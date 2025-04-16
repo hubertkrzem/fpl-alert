@@ -269,7 +269,21 @@ def detectChange():
         pStats1 = stats1[pick]
         pStats2 = stats2[pick]
 
-        if pStats1 != pStats2:
+        # Filter out the minutes data point ?
+
+        print(pick)
+        print(pStats1[1:]) # [1:] to cut out the minutes data point
+        print(pStats2[1:]) # Will minutes always be the first data point ?
+
+        # Quick check if the points at minutes [0] are different,
+        # if they are then run it into a seperate check function ?
+
+        # Check changes in minutes, only relevant when points change.
+        if pStats1[0]['points'] != pStats2[0]['points']:
+            compareChange(pStats1[0], pStats2[0]) # Write a seperate function to compare mintues as its simplified ?
+
+        # Check the rest of the player stats
+        if pStats1[1:] != pStats2[1:]:
             # new Entry, will it always be at the end of stats2?
             # More common that len will be the same ?
             # What happens when something gets deleted, ie clean sheet
@@ -279,9 +293,7 @@ def detectChange():
                 while i < len(pStats1):
                     if pStats1[i] != pStats2[i]:
 
-                        # Maybe run a notification function here?
-                        # Like notification(input1, input2): can it take
-                        compareChange(pStats2[i], pStats1[i])
+                        compareChange(pStats1[i], pStats2[i])
 
                     i += 1
 
@@ -306,61 +318,83 @@ def detectChange():
 
     return
 
-def compareChange(currentStat, previousStat=None):
+def compareChange(prevStat=None, currStat=None):
     # @Param currentStat is the most recent data point, or the only data point if its new
     # @Param previousStat is the previous stat to compare the data to, (Detect a change)
 
-    print(currentStat)
-    print(previousStat)
+    print(prevStat)
+    print(currStat)
 
-    # Define the situation id, the same for both curr and prev
-    id = currentStat['identifier']
+    # If there is current data
+    if currStat != None:
 
-    # Define the current data points
-    currPoints = currentStat['points']
-    currValue = currentStat['value']
-    currPointsMod = currentStat['points_modification']
+        # Define the situation id, should be the same for both curr and prev
+        if currStat['identifier'] == prevStat['identifier']:
+            id = currStat['identifier']
 
-    # If there is previous data, cases
-    if previousStat != None:
+        # Define the current data points
+        currPoints = currStat['points']
+        currValue = currStat['value']
+        currPointsMod = currStat['points_modification']
+
+        # Change in data handling
+        if prevStat != None:
+
+            # Define the previous data points
+            prevPoints = prevStat['points']
+            prevValue = prevStat['value']
+            prevPointsMod = prevStat['points_modification']
+            
+            # For each data identifier, different action
+            if id == 'minutes':
+                print("id: minutes")
+
+            elif id == 'goals_scored':
+                print("id: goals scored")
+                print(f"Points change: {currPoints - prevPoints}")
+                print(f'Total goals: {currValue}')
+
+        # New entry set handling
+        elif prevStat == None:
+
+            if id == 'minutes':
+                # In the case of minutes, only update if the points are different
+                # Would it be important to check this as soon as the method is called to save computing time ?
+
+                # Check the status of the game, if they come on mid game do x, if at the start y
+                print('id: first minutes')
+                print(f'Points change: +{currPoints - prevPoints}')
+                print(f'Total minutes: {currValue}')
+
+            elif id == 'goals_scored':
+                print("id: first goal scored")
+                print(f"Points change: +{currPoints / currValue}")
+                print(f'Total goals: {currValue}')
+
+            elif id == 'clean_sheets':
+                # If the clean sheet bonus gets added
+                print("id: clean sheet")
+                print(f'Points change: +{currPoints}') # Dosent require a position check, points data rigth in the stat description
+
+    # Where a data set was deleted, currStat dosent exist but prevStat does. (Clean sheets, overturned goals)
+    elif currStat == None and prevStat != None:
+
+        # Define the situation id
+        id = prevStat['identifier']
 
         # Define the previous data points
-        prevPoints = previousStat['points']
-        prevValue = previousStat['value']
-        prevPointsMod = previousStat['points_modification']
-        
-        # For each data identifier, different action
-        if id == 'minutes':
-            print("id: minutes")
+        prevPoints = prevStat['points']
+        prevValue = prevStat['value']
+        prevPointsMod = prevStat['points_modification']
 
-        elif id == 'goals_scored':
-            print("id: goals scored")
-            print(f"Points change: {currPoints - prevPoints}")
-            print(f'Total goals: {currValue}')
-
-    # If its a new entry
+        if id == 'clean_sheets':
+            print('id: clean sheet lost')
+            print(f'Points change: -{prevPoints}') # DONT ACTUALLY NEED TO DETECT POSITION AS WE CAN CHECK PREV POSITION
+ 
+    # Where both data points are blank, shouldnt happen but just in case
     else:
+        raise ValueError('No data input')
 
-        if id == 'minutes':
-            # In the case of minutes, only update if the points are different
-            # Would it be important to check this as soon as the method is called to save computing time ?
-
-            # Check the status of the game, if they come on mid game do x, if at the start y
-            print('id: minutes')
-            print(f"Points change: +{currPoints}")
-            print(f'Total minutes: {currValue}')
-
-        elif id == 'goals_scored':
-            print("id: first goal scored")
-            print(f"Points change: +{currPoints}")
-            print(f'Total goals: {currValue}')
-
-        elif id == 'clean_sheets':
-            # If the clean sheet bonus gets added
-            print("id: clean sheet")
-            print(f'Points change: +{currPoints}')
-    
-    return 
 
 '''
 
@@ -415,7 +449,9 @@ picks = return_team()
 #print(f"Current picks: {picks}")
 #print(f"Current GW: {gw}")
 #print(return_names())
-# detectChange()
+detectChange()
+
+
 
 '''
 print(pick_fixtures(picks))
