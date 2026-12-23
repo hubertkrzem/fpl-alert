@@ -1,0 +1,6 @@
+.DS_Store
+__pycache__/
+
+# Private notification settings and saved API responses
+.telegram.json
+recordings/
