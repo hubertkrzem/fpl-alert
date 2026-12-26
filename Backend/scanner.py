@@ -1,5 +1,7 @@
 """Live FPL scanner: prints your team, then every points change as it happens.
 
+Start it at any time: it sleeps between gameweeks and matches, and scans during them.
+
     python3 scanner.py --team 4176264          # keep watching
     python3 scanner.py --team 4176264 --once   # print the current state and exit
     python3 scanner.py --team 4176264 --demo   # replay a finished gameweek
@@ -10,7 +12,7 @@ import argparse
 import gzip
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,9 +20,12 @@ import requests
 
 from demo import POSITIONS, DemoSource
 from notify import TelegramNotifier, load_telegram
+from schedule import FAST, LIVE, OUTSIDE, REMINDER, UPDATING, current_gameweek, make_schedule
 
 BASE_URL = "https://fantasy.premierleague.com/api/"
 BOOTSTRAP_MAX_AGE = 600  # seconds; it is a large response that rarely changes
+RETRY_WAIT = 60          # seconds between attempts while FPL is updating
+SCHEDULE_CHECK = 3600    # longest sleep, in case FPL moves a deadline or kickoff
 
 SAVES_TARGET = 3   # every 3 saves score, so the count restarts
 DEFENSIVE_TARGET = {"DEF": 10, "MID": 12, "FWD": 12}   # scores once per match
@@ -91,7 +96,10 @@ class LiveSource:
         return datetime.now(timezone.utc)
 
     def sleep(self, seconds):
-        time.sleep(seconds)
+        # Short steps against the real clock, which keeps going while a laptop is asleep
+        end = time.time() + seconds
+        while (left := end - time.time()) > 0:
+            time.sleep(min(60, left))
 
     def finished(self):
         return False
@@ -129,30 +137,53 @@ class RecordingSource:
             file.write(line)
 
 
+class TeamNotFound(Exception):
+    pass
+
+
 class Poller:
-    """Builds snapshots of one team from any source."""
+    """Fetches the schedule, and snapshots of one team, from any source."""
 
     def __init__(self, source, team_id):
         self.source = source
         self.team_id = team_id
+        self.team_checked = False
         self.bootstrap = None
         self.bootstrap_time = None
+        self.gw = None
+        self.fixtures = []
+
+    def check_team(self):
+        """Raises TeamNotFound for a wrong ID. FPL cannot say while it is updating."""
+        try:
+            self.source.get(f"entry/{self.team_id}/")
+        except requests.HTTPError as error:
+            if error.response is not None and error.response.status_code == 404:
+                raise TeamNotFound(f"no FPL team has the ID {self.team_id}") from None
+            raise
+        self.team_checked = True
+
+    def schedule(self, fresh=True):
+        """The current mode. FPL serves this data even while it is updating."""
+        now = self.source.now()
+        if fresh or self.bootstrap is None or (now - self.bootstrap_time).total_seconds() > BOOTSTRAP_MAX_AGE:
+            self.bootstrap = self.source.get("bootstrap-static/")
+            self.bootstrap_time = now
+        event = current_gameweek(self.bootstrap["events"], now)
+        self.gw = event["id"] if event else None
+        self.fixtures = self.source.get(f"fixtures/?event={self.gw}") if event else []
+        return make_schedule(self.bootstrap["events"], self.fixtures, now)
 
     def snapshot(self):
-        get, now = self.source.get, self.source.now()
-        if self.bootstrap is None or (now - self.bootstrap_time).total_seconds() > BOOTSTRAP_MAX_AGE:
-            self.bootstrap = get("bootstrap-static/")
-            self.bootstrap_time = now
-
-        gw = next((e["id"] for e in self.bootstrap["events"] if e["is_current"]), None)
-        if gw is None:
-            raise RuntimeError("The season has not started: there is no current gameweek")
-
+        """The team in the gameweek that schedule() last found."""
+        get = self.source.get
+        if not self.team_checked:
+            self.check_team()
         return Snapshot(
-            gw=gw,
-            picks=get(f"entry/{self.team_id}/event/{gw}/picks/")["picks"],
-            live=by_id(get(f"event/{gw}/live/")["elements"]),
-            fixtures=by_id(get(f"fixtures/?event={gw}")),
+            gw=self.gw,
+            picks=get(f"entry/{self.team_id}/event/{self.gw}/picks/")["picks"],
+            live=by_id(get(f"event/{self.gw}/live/")["elements"]),
+            fixtures=by_id(self.fixtures),
             players=by_id(self.bootstrap["elements"]),
             teams=by_id(self.bootstrap["teams"]),
             scoring=self.bootstrap["game_config"]["scoring"],
@@ -316,11 +347,6 @@ def player_points(snap, player_id):
 
 def total_points(snap):
     return sum(player_points(snap, p["element"]) * p["multiplier"] for p in snap.picks)
-
-
-def is_live(fixture):
-    # "finished" only becomes true once bonus is confirmed, so late changes are kept
-    return fixture["started"] and not fixture["finished"]
 
 
 def score_line(snap, fixture_id):
@@ -518,46 +544,189 @@ def print_autosubs(old, new, now, notifier=None):
                      player_id=pick["element"])
 
 
-def next_wait(snap, now, live_wait, idle_wait):
-    """Poll quickly during matches, slowly otherwise, without sleeping past a kickoff."""
-    if any(is_live(f) for f in snap.fixtures.values()):
-        return live_wait
-    waits = [
-        (datetime.fromisoformat(f["kickoff_time"]) - now).total_seconds()
-        for f in snap.fixtures.values() if f["kickoff_time"] and not f["started"]
-    ]
-    return max(live_wait, min([idle_wait, *waits]))
+def before_kickoff(snap):
+    """The same team with nothing played yet."""
+    fixtures = {i: dict(f, started=False, finished=False, finished_provisional=False)
+                for i, f in snap.fixtures.items()}
+    return replace(snap, live={}, fixtures=fixtures)
 
 
-def watch(poller, live_wait, idle_wait, notifier=None):
-    source = poller.source
-    previous = None
-    while not source.finished():
-        wait, now = live_wait, source.now()
+def day_time(when):
+    return f"{when.astimezone():%a %d %b, %H:%M}"
+
+
+def time_left(delta):
+    minutes = max(1, round(delta.total_seconds() / 60))
+    return "1 hour" if minutes == 60 else f"{minutes} minute{'s' if minutes > 1 else ''}"
+
+
+class Watcher:
+    """Follows the gameweeks. Each step() does whatever is due and returns how long to sleep."""
+
+    def __init__(self, poller, live_wait, idle_wait, notifier=None, label=""):
+        self.poller = poller
+        self.source = poller.source
+        self.live_wait = live_wait
+        self.idle_wait = idle_wait
+        self.notifier = notifier
+        self.label = label           # added to the start message, for the demo
+        self.schedule = None
+        self.previous = None         # last snapshot of this gameweek
+        self.scan_due = False        # one more comparison is owed after scanning stops
+        self.saw_kickoff = False     # running since before this gameweek's first match
+        self.sent = set()            # status messages already sent, as (kind, gameweek)
+        self.unavailable = False
+        self.sleeping_until = None
+
+    def run(self):
+        while not self.source.finished():
+            self.source.sleep(self.step())
+        if self.notifier:
+            self.notifier.finish()
+
+    def step(self):
         try:
-            snap = poller.snapshot()
+            self.update()
         except requests.RequestException as error:
-            # FPL returns errors while it updates; keep the last snapshot and retry
-            print(f"{clock_label(now)} API unavailable, retrying: {error}", flush=True)
+            if not self.unavailable:   # one line per outage, however long it lasts
+                print(f"{clock_label(self.source.now())} FPL is unavailable, will keep trying: {error}", flush=True)
+            self.unavailable = True
         else:
-            if previous is None or previous.gw != snap.gw:
-                print_team(snap)
-                print("\nWatching for changes (Ctrl+C to stop)", flush=True)
-            else:
-                changes = diff(previous, snap)
-                print_changes(changes, snap, now, notifier)
-                print_bonus(previous, snap, now, notifier)
-                print_autosubs(previous, snap, now, notifier)
-                if any(c.points for c in changes) or total_points(previous) != total_points(snap):
-                    print(f"               Total: {total_points(snap)} points", flush=True)
-            previous = snap
-            wait = next_wait(snap, now, live_wait, idle_wait)
-        if notifier:
-            notifier.send_waiting()
-        source.sleep(wait)
-    if notifier:
-        notifier.finish()
-    print_team(previous)
+            if self.unavailable and self.schedule.mode != UPDATING:   # which has its own message
+                print(f"{clock_label(self.source.now())} FPL is available again", flush=True)
+            self.unavailable = False
+        if self.notifier:
+            self.notifier.send_waiting()
+        return self.wait()
+
+    def update(self):
+        last = self.schedule
+        # During matches the cached copy will do; otherwise it says when FPL finalises
+        schedule = self.poller.schedule(fresh=last is None or last.scan != FAST)
+        self.schedule = schedule
+        new_gameweek = last is not None and last.gw != schedule.gw
+        if last is None or new_gameweek:
+            self.previous, self.scan_due, self.saw_kickoff = None, False, new_gameweek
+        if schedule.mode == UPDATING:
+            self.saw_kickoff = True
+        self.report_mode(first=last is None)
+        self.remind()
+
+        if schedule.mode == OUTSIDE:
+            if self.previous is not None:
+                self.finish_gameweek()
+        elif self.previous is None or schedule.scan or self.scan_due:
+            self.scan()
+            self.scan_due = schedule.scan is not None
+
+    def scan(self):
+        now, snap = self.source.now(), self.poller.snapshot()
+        if self.previous is None:
+            print_team(snap)
+            print(flush=True)
+            if self.schedule.mode == UPDATING:
+                self.status("ready", f"✅ Gameweek {snap.gw}: FPL updated, team loaded",
+                            f"Waiting for the first match: {self.first_match(snap)}")
+            if self.schedule.mode == UPDATING or not self.saw_kickoff:
+                self.previous = snap
+                return
+            # FPL's update ran past kickoff, so report everything since then
+            self.previous = before_kickoff(snap)
+        changes = diff(self.previous, snap)
+        print_changes(changes, snap, now, self.notifier)
+        print_bonus(self.previous, snap, now, self.notifier)
+        print_autosubs(self.previous, snap, now, self.notifier)
+        if any(c.points for c in changes) or total_points(self.previous) != total_points(snap):
+            print(f"               Total: {total_points(snap)} points", flush=True)
+        self.previous = snap
+
+    def finish_gameweek(self):
+        """One last comparison, for autosubs and late corrections."""
+        self.scan()
+        print_team(self.previous)
+        print(flush=True)
+        self.status("final", f"🏁 Gameweek {self.previous.gw} is final",
+                    f"Total: {total_points(self.previous)} pts")
+        self.previous, self.scan_due = None, False
+
+    def first_match(self, snap):
+        kickoff = self.schedule.first_kickoff
+        if kickoff is None:
+            return "no kickoff time yet"
+        matches = [score_line(snap, i) for i, f in snap.fixtures.items()
+                   if f["kickoff_time"] and datetime.fromisoformat(f["kickoff_time"]) == kickoff]
+        return f"{', '.join(matches)}, {day_time(kickoff)}"
+
+    def report_mode(self, first):
+        gw, mode = self.schedule.gw, self.schedule.mode
+        if first:
+            self.sent.add((mode, gw))
+            if mode == LIVE:
+                self.sent.add((UPDATING, gw))
+            text = {UPDATING: f"Gameweek {gw} deadline has passed, loading your team",
+                    LIVE: f"Gameweek {gw} is under way, scanning for updates",
+                    OUTSIDE: self.next_deadline()}[mode]
+            self.status("started", "FPL scanner started", self.label + text)
+        elif mode == UPDATING:
+            self.status(UPDATING, f"🔒 Gameweek {gw} deadline has passed", "FPL is updating")
+        elif mode == LIVE:
+            self.status(LIVE, f"🟢 Gameweek {gw} is under way", "Scanning for updates")
+
+    def next_deadline(self):
+        if self.schedule.deadline is None:
+            return "No more deadlines this season"
+        return f"Gameweek {self.schedule.next_gw} deadline: {day_time(self.schedule.deadline)}"
+
+    def remind(self):
+        deadline = self.schedule.deadline
+        if deadline is None:
+            return
+        left = deadline - self.source.now()
+        if left.total_seconds() > 0 and left <= REMINDER:
+            gw = self.schedule.next_gw
+            self.status("reminder", f"⏰ Gameweek {gw} deadline in {time_left(left)}", day_time(deadline), gw)
+
+    def status(self, kind, title, body, gw=None):
+        """Print and send a status message, once per gameweek."""
+        key = kind, gw or self.schedule.gw
+        if key in self.sent:
+            return
+        self.sent.add(key)
+        announce(self.source.now(), title, body, notify=True)
+        if self.notifier:
+            self.notifier.add(title, body)
+
+    def wait(self):
+        """Seconds until there is something to do."""
+        schedule = self.schedule
+        if schedule is None:
+            return RETRY_WAIT
+        if self.unavailable:
+            wait = self.live_wait if schedule.scan == FAST else RETRY_WAIT
+        elif schedule.scan:
+            wait = self.live_wait if schedule.scan == FAST else self.idle_wait
+        else:
+            wait = SCHEDULE_CHECK
+            if schedule.wake and schedule.wake != self.sleeping_until:
+                print(f"{clock_label(self.source.now())} Sleeping until {day_time(schedule.wake)}", flush=True)
+            self.sleeping_until = schedule.wake
+        if self.notifier and self.notifier.waiting:
+            wait = min(wait, RETRY_WAIT)
+        if schedule.wake:
+            wait = min(wait, max(1, (schedule.wake - self.source.now()).total_seconds()))
+        return wait
+
+
+def print_once(poller):
+    try:
+        schedule = poller.schedule()
+        if schedule.gw is None:
+            print("The season has not started: there is no gameweek to show yet")
+            return
+        print_team(poller.snapshot())
+    except requests.RequestException as error:
+        raise SystemExit(f"FPL is not available right now, probably because it is updating. "
+                         f"Try again in a few minutes. ({error})")
 
 
 def main():
@@ -565,7 +734,7 @@ def main():
     parser.add_argument("--team", type=int, required=True, help="FPL team ID")
     parser.add_argument("--once", action="store_true", help="print the current state and exit")
     parser.add_argument("--interval", type=int, default=30, help="seconds between polls during matches")
-    parser.add_argument("--idle-interval", type=int, default=300, help="seconds between polls otherwise")
+    parser.add_argument("--idle-interval", type=int, default=300, help="seconds between polls while FPL confirms bonus and final points")
     parser.add_argument("--demo", action="store_true", help="replay a finished gameweek instead of live data")
     parser.add_argument("--event", type=int, help="demo: gameweek to replay (default: latest finished)")
     parser.add_argument("--seed", type=int, default=1, help="demo: same seed, same timeline")
@@ -586,14 +755,16 @@ def main():
 
     source = LiveSource()
     try:
-        source.get(f"entry/{args.team}/")
-    except requests.HTTPError as error:
-        if error.response.status_code == 404:
-            parser.error(f"no FPL team has the ID {args.team}")
-        raise
+        Poller(source, args.team).check_team()
+    except TeamNotFound as error:
+        parser.error(str(error))
+    except requests.RequestException:
+        pass   # FPL is updating or unreachable, so this is checked again later
     if args.demo:
         try:
             source = DemoSource(source.get, args.team, args.event, args.seed, args.speed)
+        except requests.RequestException as error:
+            raise SystemExit(f"FPL is not available right now, so the demo cannot load. ({error})")
         except ValueError as error:
             parser.error(str(error))
     if args.record:
@@ -604,15 +775,18 @@ def main():
         print(f"Recording to {path}")
     poller = Poller(source, args.team)
     if args.once:
-        print_team(poller.snapshot())
+        print_once(poller)
         return
     notifier = None
     if args.notify:
         notifier = TelegramNotifier(telegram["token"], telegram["chat_id"], args.team, args.photos)
         print("Sending notifications to Telegram")
-        notifier.add("FPL scanner started", "Demo gameweek" if args.demo else "Watching for live changes")
+    print("Press Ctrl+C to stop")
+    label = "Demo. " if args.demo else ""
     try:
-        watch(poller, args.interval, args.idle_interval, notifier)
+        Watcher(poller, args.interval, args.idle_interval, notifier, label).run()
+    except TeamNotFound as error:
+        raise SystemExit(f"Stopped: {error}")
     except KeyboardInterrupt:
         print("\nStopped")
         if notifier and notifier.waiting:

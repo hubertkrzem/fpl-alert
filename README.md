@@ -31,15 +31,25 @@ python3 scanner.py --team <team ID> --record --notify   # watch live, save the d
 python3 scanner.py --team <team ID> --demo              # replay a finished gameweek
 ```
 
-The scanner has to keep running to send alerts. On a Mac, put `caffeinate -i` in front of the command to stop it going to sleep.
+You can start the scanner at any time and leave it running. It works out where the gameweek is and does only what is needed:
+
+| Mode | When | What it does |
+| --- | --- | --- |
+| Outside a gameweek | The last gameweek is final and the next deadline hasn't passed | Sleeps until an hour before the deadline, then until the deadline |
+| Updating | The deadline has passed but the first match hasn't started | Tries every minute until FPL has finished updating, loads your team, then sleeps until kickoff |
+| During a gameweek | From the first kickoff until FPL marks the gameweek final | Checks every 30 seconds during matches and every 5 minutes while bonus or final points are being confirmed, and sleeps between matches |
+
+While asleep it checks the schedule once an hour, in case a deadline or kickoff moves.
+
+It has to be running to send alerts. On a Mac, keep it plugged in with the lid open, and put `caffeinate -i` in front of the command to stop it going to sleep. Nothing is saved between runs, so if you restart it during a gameweek, you get alerts from then on but not for what it missed.
 
 | Option | What it does |
 | --- | --- |
 | `--notify` | Send alerts through Telegram |
 | `--photos` | Include player headshots in alerts |
 | `--record` | Save every API response to `recordings/` |
-| `--interval` | Seconds between polls during matches |
-| `--idle-interval` | Seconds between polls the rest of the time |
+| `--interval` | Seconds between checks during matches (default 30) |
+| `--idle-interval` | Seconds between checks while bonus or final points are being confirmed (default 300) |
 | `--demo` | Replay a finished gameweek instead of using live data |
 | `--event` | Demo: which gameweek to replay (default: the latest finished one) |
 | `--speed` | Demo: simulated seconds per real second (default 300, 0 for no waiting) |
@@ -58,6 +68,8 @@ Console lines marked 🔔 are the ones sent to your phone. Alerts cover:
 - saves and defensive actions, once they earn points
 - bonus points at full time, and again if they change
 
+It also sends status messages: an hour before the deadline, when the deadline passes, when FPL has updated and your team is loaded, when the first match starts, and when the gameweek is final.
+
 Players on your FPL bench don't trigger alerts. Progress towards saves and defensive actions appears only in the console.
 
 ## Files
@@ -65,6 +77,7 @@ Players on your FPL bench don't trigger alerts. Progress towards saves and defen
 | File | Purpose |
 | --- | --- |
 | `Backend/scanner.py` | Main program |
+| `Backend/schedule.py` | Works out the current mode and when to wake up |
 | `Backend/demo.py` | Simulates a finished gameweek for `--demo` |
 | `Backend/notify.py` | Sends Telegram messages |
 | `Backend/telegram_setup.py` | One-time Telegram setup |

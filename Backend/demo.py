@@ -12,6 +12,8 @@ import random
 import time
 from datetime import datetime, timedelta
 
+import requests
+
 POSITIONS = {1: "GKP", 2: "DEF", 3: "MID", 4: "FWD"}
 
 # Counted stats whose times are random while the player is on the pitch
@@ -29,6 +31,8 @@ SECOND_HALF_STOPPAGE = 4
 BONUS_DELAY = 60
 BPS_REVIEW = 20   # when the demo's one bps correction arrives, after full time
 FULL_TIME = 90 + SECOND_HALF_STOPPAGE
+
+UPDATE_LENGTH = 40   # how long FPL is unavailable after the deadline
 
 NEVER = math.inf
 
@@ -336,7 +340,10 @@ class DemoSource:
         self.correct_some_bps(random.Random(f"{seed}:bps"))
 
         self.end = max(s.bonus_time for s in self.sims.values()) + timedelta(minutes=30)
-        self.time = min(s.kickoff for s in self.sims.values()) - timedelta(minutes=1)
+        deadline = next(e["deadline_time"] for e in self.bootstrap["events"] if e["id"] == self.gw)
+        self.deadline = datetime.fromisoformat(deadline)
+        self.updated = self.deadline + timedelta(minutes=UPDATE_LENGTH)
+        self.time = self.deadline - timedelta(minutes=65)   # in time for the one-hour reminder
 
     def overturn_a_goal(self, positions, rng):
         """Give one of the team's outfield players a goal that VAR then removes."""
@@ -371,21 +378,34 @@ class DemoSource:
         self.time += timedelta(seconds=seconds)
 
     def finished(self):
-        return self.time > self.end + timedelta(minutes=10)
+        return self.time > self.end + timedelta(minutes=30)
 
     # API
 
     def get(self, path):
         if path == "bootstrap-static/":
-            events = [dict(e, is_current=e["id"] == self.gw) for e in self.bootstrap["events"]]
-            return dict(self.bootstrap, events=events)
-        if path.startswith("fixtures/"):
+            return dict(self.bootstrap, events=[self.event(e) for e in self.bootstrap["events"]])
+        if path == f"fixtures/?event={self.gw}":
             return [sim.fixture_json(self.time) for sim in self.sims.values()]
+        if path.startswith("fixtures/"):
+            return []   # other gameweeks are not replayed
+        if self.deadline <= self.time < self.updated:
+            response = requests.Response()
+            response.status_code = 503
+            raise requests.HTTPError("503 The game is being updated (demo)", response=response)
+        if path.startswith("entry/") and path.count("/") == 2:
+            return {}
         if path == f"event/{self.gw}/live/":
             return self.live()
         if path.endswith(f"/event/{self.gw}/picks/"):
             return self.picks()
         raise KeyError(f"The demo has no data for {path}")
+
+    def event(self, event):
+        """FPL's own flags as they would have been at this moment."""
+        current = self.gw if self.time >= self.updated else self.gw - 1
+        final = event["id"] < self.gw or (event["id"] == self.gw and self.time >= self.end)
+        return dict(event, is_current=event["id"] == current, finished=final, data_checked=final)
 
     def live(self):
         if self.time >= self.end:
