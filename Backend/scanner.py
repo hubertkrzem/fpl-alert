@@ -21,6 +21,7 @@ import requests
 from demo import POSITIONS, DemoSource
 from notify import TelegramNotifier, load_telegram
 from schedule import FAST, LIVE, OUTSIDE, REMINDER, UPDATING, current_gameweek, make_schedule
+from substitutions import PitchTracker
 
 BASE_URL = "https://fantasy.premierleague.com/api/"
 BOOTSTRAP_MAX_AGE = 600  # seconds; it is a large response that rarely changes
@@ -255,7 +256,10 @@ def player_stats(snap, player_id):
 
 
 def diff(old, new):
-    """Every stat change for the picked players between two snapshots."""
+    """Every stat change for the picked players between two snapshots.
+
+    However much happened in between, each goal, card and so on is its own change.
+    """
     changes = []
     empty = {"value": 0, "points": 0}
     for pick in new.picks:
@@ -281,12 +285,15 @@ def diff(old, new):
                     label = "Started" if kind == "start" else "Came on as a substitute"
                 else:
                     kind, label = "sixty", "60 minutes played"
+                if kind != "sixty" and b["value"] >= 60:   # both since the last check
+                    sixty = new.scoring["long_play"] - new.scoring["short_play"]
+                    changes.append(Change(pid, fixture_id, label, a["value"], b["value"], points - sixty,
+                                          identifier, kind=kind))
+                    kind, label, points = "sixty", "60 minutes played", sixty
                 changes.append(Change(pid, fixture_id, label, a["value"], b["value"], points, identifier, kind=kind))
                 continue
             if identifier in ("saves", "defensive_contribution"):
-                change = progress_change(pid, key, a, b, position, new.scoring)
-                if change:
-                    changes.append(change)
+                changes += progress_changes(pid, key, a, b, position, new.scoring)
                 continue
             label = LABELS.get(identifier, identifier)
             if b["value"] < a["value"]:
@@ -296,11 +303,15 @@ def diff(old, new):
                 continue   # reported together with the goal
             if identifier == "goals_conceded" and fixture_id in conceded_in:
                 sheet = (fixture_id, "clean_sheets")
-                points += after.get(sheet, empty)["points"] - before.get(sheet, empty)["points"]
-                if position == "MID" and a["value"] and b["value"]:
-                    continue   # only the first goal costs a midfielder anything
-                label = conceded_label(a["value"], b["value"], sheet in after)
-            changes.append(Change(pid, fixture_id, label, a["value"], b["value"], points, identifier))
+                lost = after.get(sheet, empty)["points"] - before.get(sheet, empty)["points"]
+                changes += conceded_changes(pid, key, a, b, points, lost, sheet in after, position)
+                continue
+            if identifier == "bonus" or abs(b["value"] - a["value"]) < 2:
+                changes.append(Change(pid, fixture_id, label, a["value"], b["value"], points, identifier))
+                continue
+            steps = one_at_a_time(a["value"], b["value"])
+            changes += match_total([Change(pid, fixture_id, label, was, now, int(points / len(steps)), identifier)
+                                    for was, now in steps], points)
     return changes
 
 
@@ -314,8 +325,20 @@ def started(snap, player_id, fixture_id, minutes):
     return fixture is not None and fixture["minutes"] - minutes <= START_LEEWAY
 
 
-def progress_change(player_id, key, a, b, position, scoring):
-    """A step towards save or defensive points, or None if it no longer matters."""
+def one_at_a_time(old, new):
+    """[(0, 1), (1, 2)] for 0 -> 2, and the same idea going down."""
+    step = 1 if new > old else -1
+    return [(value, value + step) for value in range(old, new, step)]
+
+
+def match_total(changes, points):
+    """Make the separate changes add up to the points FPL gave for all of them."""
+    changes[-1].points += points - sum(c.points for c in changes)
+    return changes
+
+
+def progress_changes(player_id, key, a, b, position, scoring):
+    """Steps towards save or defensive points. Empty once they no longer matter."""
     fixture_id, identifier = key
     old, new, points = a["value"], b["value"], b["points"] - a["points"]
     if identifier == "saves":
@@ -326,19 +349,33 @@ def progress_change(player_id, key, a, b, position, scoring):
         reward = scoring["defensive_contribution"][position]
         count = new
         if min(old, new) >= target:
-            return None   # already scored, and it only scores once
+            return []   # already scored, and it only scores once
     if new < old:   # FPL corrected the count
-        return Change(player_id, fixture_id, label + " reduced", old, new, points, identifier, notify=bool(points))
-    return Change(player_id, fixture_id, label, old, new, points, identifier,
-                  notify=bool(points), step=(count, target, reward))
+        return [Change(player_id, fixture_id, label + " reduced", old, new, points, identifier, notify=bool(points))]
+    # Several sets of saves since the last check are reported one by one
+    times = points // reward if points else 1
+    return [Change(player_id, fixture_id, label, old, new, points // times, identifier, notify=bool(points),
+                   step=(count if i == times - 1 else 0, target, reward)) for i in range(times)]
 
 
-def conceded_label(old, new, has_clean_sheet):
-    count = abs(new - old)
-    label = "Goal conceded" if count == 1 else f"{count} goals conceded"
-    if new < old:
-        return label + " overturned" + (", clean sheet restored" if has_clean_sheet else "")
-    return label + (", clean sheet lost" if old == 0 else "")
+def conceded_changes(player_id, key, a, b, points, clean_sheet_points, has_clean_sheet, position):
+    """One change per goal conceded. The clean sheet goes with the first goal."""
+    fixture_id, identifier = key
+    steps = one_at_a_time(a["value"], b["value"])
+    if position == "MID":
+        steps = [s for s in steps if 0 in s]   # only the first goal costs a midfielder anything
+    changes = []
+    for old, new in steps:
+        cost = old // 2 - new // 2 if position in ("GKP", "DEF") else 0   # -1 for every second goal
+        label = "Goal conceded" + (" overturned" if new < old else "")
+        if min(old, new) == 0:
+            cost += clean_sheet_points
+            if new > old:
+                label += ", clean sheet lost"
+            elif has_clean_sheet:
+                label += ", clean sheet restored"
+        changes.append(Change(player_id, fixture_id, label, old, new, cost, identifier))
+    return match_total(changes, points + clean_sheet_points) if changes else []
 
 
 def player_points(snap, player_id):
@@ -445,8 +482,7 @@ def push_title(change, name, multiplier):
     if change.new_value < change.old_value:
         emoji = "✅" if change.identifier == "goals_conceded" else "❌"
     elif change.identifier in ("goals_scored", "assists") and change.new_value > 1:
-        added = change.new_value - change.old_value
-        label = f"{added} {label}s" if added > 1 else f"{ordinal(change.new_value)} {label}"
+        label = f"{ordinal(change.new_value)} {label}"
     return f"{emoji} {name} {label}, {score}"
 
 
@@ -544,6 +580,60 @@ def print_autosubs(old, new, now, notifier=None):
                      player_id=pick["element"])
 
 
+def off_summary(snap, player_id, fixture_id, minutes, multiplier):
+    """What coming off means for a player's points, as a list of short phrases."""
+    position = POSITIONS[snap.players[player_id]["element_type"]]
+    stats = {identifier: stat for (fixture, identifier), stat in player_stats(snap, player_id).items()
+             if fixture == fixture_id}
+    # FPL's conceded count covers the whole gameweek, so it is unclear with two matches
+    single_match = len(snap.live[player_id]["explain"]) == 1
+    conceded = stats.get("goals_conceded", {"value": 0})["value"]
+    reward = snap.scoring["clean_sheets"][position] * multiplier
+    loses_goals = snap.scoring["goals_conceded"][position] < 0
+    clean_sheet = "clean_sheets" in stats
+    parts, at_risk = [], False
+
+    if minutes < 60:
+        parts.append(f"{60 - minutes} min short of 60")
+        if reward and single_match and not conceded:
+            parts.append(f"misses the clean sheet ({reward:+})")
+    if "red_cards" in stats:
+        # Goals conceded still count against a player who was sent off
+        at_risk = loses_goals or clean_sheet
+        if clean_sheet:
+            parts.append(f"clean sheet ({reward:+}) can still be lost")
+        elif loses_goals:
+            parts.append("can still lose points for goals conceded")
+    elif clean_sheet:
+        parts.append(f"clean sheet safe ({reward:+})")
+
+    points = sum(stat["points"] for stat in stats.values()) * multiplier
+    parts.append(f"on {points} {plural(points)}" if at_risk
+                 else f"locked on {points} {plural(points)}, apart from bonus")
+    return parts
+
+
+def print_off(off, snap, now, notifier=None):
+    """Players in the squad who have left the pitch."""
+    picks = {p["element"]: p for p in snap.picks}
+    for player_id, fixture_id, minutes in off:
+        pick = picks.get(player_id)
+        if pick is None or snap.fixtures[fixture_id]["finished_provisional"]:
+            continue
+        sent_off = any(s["identifier"] == "red_cards" for e in snap.live[player_id]["explain"]
+                       if e["fixture"] == fixture_id for s in e["stats"])
+        when = "at half-time" if minutes == 45 and not sent_off else f"after {minutes} min"
+        what = f"{'was sent off' if sent_off else 'came off'} {when}"
+        summary = ", ".join(off_summary(snap, player_id, fixture_id, minutes, pick["multiplier"] or 1))
+        match = score_line(snap, fixture_id)
+        note = f" [{role(pick)}]" if role(pick) else ""
+        notify = bool(pick["multiplier"])
+        announce(now, f"{snap.players[player_id]['web_name']}{note} {what}: {summary}", match, notify)
+        if notify:
+            push(notifier, snap, f"{'🟥' if sent_off else '🔻'} {push_name(snap, pick)} {what}",
+                 f"{summary[0].upper()}{summary[1:]}\n{match}", player_id=player_id)
+
+
 def before_kickoff(snap):
     """The same team with nothing played yet."""
     fixtures = {i: dict(f, started=False, finished=False, finished_provisional=False)
@@ -572,6 +662,7 @@ class Watcher:
         self.label = label           # added to the start message, for the demo
         self.schedule = None
         self.previous = None         # last snapshot of this gameweek
+        self.pitch = PitchTracker()  # who has come off
         self.scan_due = False        # one more comparison is owed after scanning stops
         self.saw_kickoff = False     # running since before this gameweek's first match
         self.sent = set()            # status messages already sent, as (kind, gameweek)
@@ -607,6 +698,7 @@ class Watcher:
         new_gameweek = last is not None and last.gw != schedule.gw
         if last is None or new_gameweek:
             self.previous, self.scan_due, self.saw_kickoff = None, False, new_gameweek
+            self.pitch = PitchTracker()
         if schedule.mode == UPDATING:
             self.saw_kickoff = True
         self.report_mode(first=last is None)
@@ -621,6 +713,7 @@ class Watcher:
 
     def scan(self):
         now, snap = self.source.now(), self.poller.snapshot()
+        off = self.pitch.update(snap)
         if self.previous is None:
             print_team(snap)
             print(flush=True)
@@ -634,6 +727,7 @@ class Watcher:
             self.previous = before_kickoff(snap)
         changes = diff(self.previous, snap)
         print_changes(changes, snap, now, self.notifier)
+        print_off(off, snap, now, self.notifier)
         print_bonus(self.previous, snap, now, self.notifier)
         print_autosubs(self.previous, snap, now, self.notifier)
         if any(c.points for c in changes) or total_points(self.previous) != total_points(snap):

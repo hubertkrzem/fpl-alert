@@ -64,11 +64,14 @@ Console lines marked 🔔 are the ones sent to your phone. Alerts cover:
 - players starting, or coming on as a substitute
 - goals, assists and other points changes
 - 60 minutes played, and clean sheets
+- players coming off, with what it means: a missed clean sheet, or points locked in
 - goals conceded, including when the clean sheet is lost
 - saves and defensive actions, once they earn points
 - bonus points at full time, and again if they change
 
 It also sends status messages: an hour before the deadline, when the deadline passes, when FPL has updated and your team is loaded, when the first match starts, and when the gameweek is final.
+
+FPL doesn't say when a player comes off, so the scanner works it out from their minutes stopping. That takes about 2 minutes of play, so it can miss someone who comes off in the last couple of minutes.
 
 Players on your FPL bench don't trigger alerts. Progress towards saves and defensive actions appears only in the console.
 
@@ -78,6 +81,7 @@ Players on your FPL bench don't trigger alerts. Progress towards saves and defen
 | --- | --- |
 | `Backend/scanner.py` | Main program |
 | `Backend/schedule.py` | Works out the current mode and when to wake up |
+| `Backend/substitutions.py` | Works out when players come off |
 | `Backend/demo.py` | Simulates a finished gameweek for `--demo` |
 | `Backend/notify.py` | Sends Telegram messages |
 | `Backend/telegram_setup.py` | One-time Telegram setup |
