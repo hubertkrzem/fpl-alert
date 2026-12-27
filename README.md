@@ -1,4 +1,4 @@
-# FPL Notifs
+# FPL Alert
 
 Live Fantasy Premier League alerts for your team. The scanner polls the public FPL API, compares each response with the last one, and prints every points change to the console. It can also send the important ones to your phone through Telegram.
 
@@ -68,6 +68,11 @@ Console lines marked 🔔 are the ones sent to your phone. Alerts cover:
 - goals conceded, including when the clean sheet is lost
 - saves and defensive actions, once they earn points
 - bonus points at full time, and again if they change
+- players brought in from your bench by an autosub
+
+Each event gets its own alert, even if several happen between two checks. For example, two quick goals are sent as "goal" and "2nd goal".
+
+Alerts can only be as quick as FPL's own data. In the one goal measured so far, FPL showed it about 3 minutes after it was scored.
 
 It also sends status messages: an hour before the deadline, when the deadline passes, when FPL has updated and your team is loaded, when the first match starts, and when the gameweek is final.
 
@@ -109,5 +114,8 @@ To add one, copy the closest test: `match(...)` describes what FPL says at one m
 
 ## Planned
 
+- Saved progress, so a restart doesn't miss any alerts
+- Telegram messages when FPL goes down during a match, and when it's back
+- Cloud hosting, so it doesn't need a laptop left on
 - iOS app, built with SwiftUI
 - Android and web versions
