@@ -86,6 +86,27 @@ Players on your FPL bench don't trigger alerts. Progress towards saves and defen
 | `Backend/notify.py` | Sends Telegram messages |
 | `Backend/telegram_setup.py` | One-time Telegram setup |
 
+## Tests
+
+```
+pip3 install pytest
+python3 -m pytest        # from the folder this README is in
+python3 -m pytest -v     # also list every scenario
+```
+
+They take under a second and need no internet or Telegram. Each one covers a single scenario, and its note explains the edge case, so they also describe how the scanner behaves.
+
+| File | Covers |
+| --- | --- |
+| `tests/test_points.py` | One event at a time: which alert, for how many points |
+| `tests/test_coming_off.py` | Players coming off, red cards, and what can't be detected |
+| `tests/test_several_events.py` | Several events between two checks |
+| `tests/test_timing.py` | The three modes, sleeping, starting at any time, outages |
+| `tests/test_telegram.py` | Order, retries, and keeping the bot token private |
+| `tests/test_real_matches.py` | Clips of real FPL data from gameweek 17 |
+
+To add one, copy the closest test: `match(...)` describes what FPL says at one moment, and `alerts(before, after)` returns what the scanner sends.
+
 ## Planned
 
 - iOS app, built with SwiftUI
