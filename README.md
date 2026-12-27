@@ -114,8 +114,7 @@ To add one, copy the closest test: `match(...)` describes what FPL says at one m
 
 ## Planned
 
-- Saved progress, so a restart doesn't miss any alerts
-- Telegram messages when FPL goes down during a match, and when it's back
-- Cloud hosting, so it doesn't need a laptop left on
-- iOS app, built with SwiftUI
-- Android and web versions
+1. **Saved progress:** pick up where it left off after a restart, without missing any alerts.
+2. **VM hosting:** run on a cloud server, so it doesn't need a laptop left on.
+3. **Faster alerts from other sources:** use live data from outside FPL to send alerts sooner, with FPL still confirming the points.
+4. **A full app:** develop it from a script with Telegram alerts into a complete app.
