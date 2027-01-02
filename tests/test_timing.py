@@ -188,6 +188,55 @@ def test_wrong_team_id_stops_the_scanner():
         run(KICKOFFS[0], down=lambda path, now: 404 if path == "entry/1/" else None)
 
 
+class FakeSession:
+    """Answers with `replies` in turn, and counts the requests."""
+
+    def __init__(self, *replies):
+        self.replies, self.requests = list(replies), 0
+
+    def get(self, url, timeout):
+        self.requests += 1
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def close(self):
+        pass
+
+
+def reply(status):
+    response = requests.Response()
+    response.status_code, response._content = status, b'{"ok": true}'
+    return response
+
+
+RESET = requests.ConnectionError("Connection reset by peer")
+
+
+def test_reconnects_straight_away_after_a_reset():
+    """A connection left open between checks can be closed while idle. This printed "FPL is
+    unavailable" dozens of times in gameweek 18, and cost a minute at kickoff."""
+    source = LiveSource()
+    source.session = FakeSession(RESET, reply(200))
+    assert source.get("fixtures/") == {"ok": True}
+
+
+@pytest.mark.parametrize("replies, error, attempts", [
+    ((RESET, RESET), requests.ConnectionError, 2),
+    ((reply(503),), requests.HTTPError, 1),
+    ((requests.ReadTimeout(),), requests.ReadTimeout, 1),
+])
+def test_real_problems_are_still_reported(replies, error, attempts):
+    """It tries again only once, and only when the connection failed: not when FPL answers
+    that it is unavailable, or takes too long."""
+    source = LiveSource()
+    source.session = FakeSession(*replies)
+    with pytest.raises(error):
+        source.get("fixtures/")
+    assert source.session.requests == attempts
+
+
 def test_sleep_notices_when_the_laptop_was_asleep(monkeypatch):
     """The clock jumps ahead during a long sleep: it must wake within a minute, not sleep the rest."""
     clock, naps = [0], []

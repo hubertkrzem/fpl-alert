@@ -89,7 +89,12 @@ class LiveSource:
         self.session = requests.Session()
 
     def get(self, path):
-        response = self.session.get(BASE_URL + path, timeout=15)
+        try:
+            response = self.session.get(BASE_URL + path, timeout=15)
+        except requests.ConnectionError:
+            # Usually a kept-open connection that was closed while idle, so try once on a new one
+            self.session.close()
+            response = self.session.get(BASE_URL + path, timeout=15)
         response.raise_for_status()
         return response.json()
 
@@ -386,6 +391,29 @@ def total_points(snap):
     return sum(player_points(snap, p["element"]) * p["multiplier"] for p in snap.picks)
 
 
+def current_score(snap, fixture):
+    """(home, away) goals: FPL's score, or the goals its players have if that is higher.
+
+    FPL often credits the scorer a minute or two before it updates the score, and leaves
+    the score empty when a match starts.
+    """
+    home, away = fixture["team_h"], fixture["team_a"]
+    goals = {home: 0, away: 0}
+    for player_id, element in snap.live.items():
+        team = snap.players.get(player_id, {}).get("team")
+        if team not in goals:
+            continue
+        opponent = away if team == home else home
+        for match in element["explain"]:
+            if match["fixture"] == fixture["id"]:
+                for stat in match["stats"]:
+                    if stat["identifier"] == "goals_scored":
+                        goals[team] += stat["value"]
+                    elif stat["identifier"] == "own_goals":
+                        goals[opponent] += stat["value"]
+    return max(fixture["team_h_score"] or 0, goals[home]), max(fixture["team_a_score"] or 0, goals[away])
+
+
 def score_line(snap, fixture_id):
     f = snap.fixtures.get(fixture_id)
     if f is None:
@@ -394,7 +422,8 @@ def score_line(snap, fixture_id):
     if not f["started"]:
         return f"{home} v {away}"
     state = "FT" if f["finished"] or f["finished_provisional"] else f"{f['minutes']}'"
-    return f"{home} {f['team_h_score']}-{f['team_a_score']} {away} ({state})"
+    home_goals, away_goals = current_score(snap, f)
+    return f"{home} {home_goals}-{away_goals} {away} ({state})"
 
 
 def role(pick):
@@ -556,13 +585,13 @@ def print_bonus(old, new, now, notifier=None):
         # Matches with only bench players in them are not worth a notification
         counts = any(e["fixture"] == fixture_id for p in new.picks if p["multiplier"]
                      for e in new.live.get(p["element"], {}).get("explain", []))
-        # Nor is a final tally that only confirms the provisional one
-        notify = counts and before != after
         match = score_line(new, fixture_id)
-        announce(now, f"{title}, {match}: {names or 'none'}", notify=notify)
-        if notify:
+        announce(now, f"{title}, {match}: {names or 'none'}", notify=counts)
+        if counts:
             active = [p["element"] for p in new.picks if p["multiplier"]]
-            push(notifier, new, f"⭐ {title}: {match}", names or "none",
+            # After the first tally, only a change to the team's own points makes a sound
+            silent = bool(before) and all(before.get(p) == after.get(p) for p in active)
+            push(notifier, new, f"⭐ {title}: {match}", names or "none", silent,
                  player_id=next((p for p, _ in ranked if p in active), None))
 
 

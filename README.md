@@ -67,12 +67,12 @@ Console lines marked 🔔 are the ones sent to your phone. Alerts cover:
 - players coming off, with what it means: a missed clean sheet, or points locked in
 - goals conceded, including when the clean sheet is lost
 - saves and defensive actions, once they earn points
-- bonus points at full time, and again if they change
+- bonus points at full time, when they change, and when FPL confirms them (silent unless your points change)
 - players brought in from your bench by an autosub
 
 Each event gets its own alert, even if several happen between two checks. For example, two quick goals are sent as "goal" and "2nd goal".
 
-Alerts can only be as quick as FPL's own data. In the one goal measured so far, FPL showed it about 3 minutes after it was scored.
+Alerts can only be as quick as FPL's own data. In the one goal measured so far, FPL showed it about 3 minutes after it was scored. FPL can take another minute or two to update the score, so alerts count the players' goals if those are ahead.
 
 It also sends status messages: an hour before the deadline, when the deadline passes, when FPL has updated and your team is loaded, when the first match starts, and when the gameweek is final.
 
@@ -105,6 +105,7 @@ They take under a second and need no internet or Telegram. Each one covers a sin
 | --- | --- |
 | `tests/test_points.py` | One event at a time: which alert, for how many points |
 | `tests/test_coming_off.py` | Players coming off, red cards, and what can't be detected |
+| `tests/test_score.py` | The score in alerts when FPL is slow to update it |
 | `tests/test_several_events.py` | Several events between two checks |
 | `tests/test_timing.py` | The three modes, sleeping, starting at any time, outages |
 | `tests/test_telegram.py` | Order, retries, and keeping the bot token private |

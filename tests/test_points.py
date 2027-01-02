@@ -144,16 +144,38 @@ def test_defensive_actions_corrected_below_the_target():
     assert alerts(before, after) == ["❌ Forward defensive actions reduced, -2 pts"]
 
 
-def test_bonus_at_full_time_then_changed_then_confirmed():
-    """The tally is sent at full time and when it changes, but not when FPL only confirms it."""
-    playing = {"Forward": {"minutes": 90}, "Defender": {"minutes": 90, "goals_conceded": 1}}
-    first, corrected = {"Forward": 40, "Rival": 30, "Defender": 20}, {"Forward": 40, "Rival": 30, "Defender": 35}
-    sent = scan(match(90, **playing),
-                match(90, full_time=True, bps=first, **playing),
-                match(90, full_time=True, bps=corrected, **playing),
-                match(90, confirmed=True, bps=corrected, bonus={"Forward": 3, "Defender": 2, "Rival": 1}, **playing)).sent
-    assert [title.split(":")[0] for title, _, _ in sent] == ["⭐ Provisional bonus", "⭐ Provisional bonus changed"]
-    assert sent[1][1].startswith("3 Forward* (40 bps), 2 Defender* (35 bps), 1 Rival (30 bps)")
+def bonus_alerts(*tallies, final=None):
+    """[(title without the score, silent)] for each bps tally at full time, then the final bonus."""
+    playing = {"Forward": {"minutes": 90}, "Captain": {"minutes": 90}}
+    checks = [match(90, **playing)] + [match(90, full_time=True, bps=bps, **playing) for bps in tallies]
+    if final:
+        checks.append(match(90, confirmed=True, bps=tallies[-1], bonus=final, **playing))
+    return [(title.split(":")[0], silent) for title, _, silent in scan(*checks).sent]
+
+
+def test_bonus_confirmed_unchanged_is_silent():
+    """The full-time tally makes a sound. FPL confirming the same points later does not."""
+    assert bonus_alerts({"Forward": 40, "Rival": 30, "Keeper": 20},
+                        final={"Forward": 3, "Rival": 2, "Keeper": 1}) == [
+        ("⭐ Provisional bonus", False), ("⭐ Final bonus", True)]
+
+
+def test_bonus_change_for_your_player_makes_a_sound():
+    """Forward drops from 3 to 2, as Rogers did overnight in gameweek 18."""
+    assert bonus_alerts({"Forward": 40, "Rival": 30, "Keeper": 20}, {"Forward": 40, "Rival": 41, "Keeper": 20}) == [
+        ("⭐ Provisional bonus", False), ("⭐ Provisional bonus changed", False)]
+
+
+def test_bonus_change_for_other_players_is_silent():
+    """Only Rival and a bench player swap, so your points stay the same."""
+    assert bonus_alerts({"Forward": 40, "Rival": 30, "Benched": 20}, {"Forward": 40, "Rival": 30, "Benched": 35}) == [
+        ("⭐ Provisional bonus", False), ("⭐ Provisional bonus changed", True)]
+
+
+def test_final_bonus_that_differs_from_provisional_makes_a_sound():
+    """Your player loses their only bonus point when FPL confirms it."""
+    assert bonus_alerts({"Rival": 40, "Benched": 30, "Forward": 20}, final={"Rival": 3, "Benched": 2, "Keeper": 1}) == [
+        ("⭐ Provisional bonus", False), ("⭐ Final bonus (changed)", False)]
 
 
 def test_tied_players_share_the_higher_bonus():
